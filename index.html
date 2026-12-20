@@ -223,6 +223,7 @@ function load() {
   if (!D || !D.accounts) { D = seed(); save(true); }
   D.rates = D.rates || { COP: 3435.71, VES: 939.92, MXN: 18, date: {}, src: {} };
   D.rates.date = D.rates.date || {}; D.rates.src = D.rates.src || {};
+  migrateUsd();
 }
 function save(quiet) {
   if (!quiet) D.changedAt = new Date().toISOString();
@@ -249,6 +250,24 @@ function toUsd(c, cur) { return cur === 'USD' ? c : c / rate(cur); }
 function fromUsd(c, cur) { return cur === 'USD' ? c : c * rate(cur); }
 function fmtDisp(usdC) { return fmt(fromUsd(usdC, D.disp), D.disp); }
 function approx(c, cur) { return cur === D.disp ? '' : '≈ ' + fmt(fromUsd(toUsd(c, cur), D.disp), D.disp); }
+// valor en dólares fijado al registrar (opción A); si falta, con la tasa actual
+function amtUsd(t) { if (t.usd != null) return t.usd; var cur = t.type === 'transfer' ? acctCur(t.from) : acctCur(t.account); return toUsd(t.type === 'transfer' ? t.amountFrom : t.amount, cur); }
+function feeUsd(t) { if (!t.fee) return 0; if (t.feeUsd != null) return t.feeUsd; return toUsd(t.fee, acctCur(t.from)); }
+function fixUsd(t, keepRate) {
+  if (t.type === 'transfer') {
+    var cF = acctCur(t.from), cT = acctCur(t.to), r;
+    if (cF === 'USD') { t.usd = t.amountFrom; r = cT === 'USD' ? 1 : t.amountTo / t.amountFrom; }
+    else if (cT === 'USD') { t.usd = t.amountTo; r = t.amountFrom / t.amountTo; }
+    else { r = keepRate && t.usdRate ? t.usdRate : rate(cF); t.usd = Math.round(t.amountFrom / r); }
+    t.usdRate = Math.round(r * 10000) / 10000;
+    t.feeUsd = t.fee ? (cF === 'USD' ? t.fee : Math.round(t.fee / (cT === 'USD' || cF === 'USD' ? r : rate(cF)))) : 0;
+  } else {
+    var cur = acctCur(t.account), rr = cur === 'USD' ? 1 : (keepRate && t.usdRate ? t.usdRate : rate(cur));
+    t.usdRate = rr; t.usd = Math.round(t.amount / rr);
+  }
+  return t;
+}
+function migrateUsd() { var ch = false; D.txs.forEach(function (t) { if (t.usd == null) { fixUsd(t); ch = true; } }); if (ch) save(true); }
 function txCount(id) { return D.txs.filter(function (t) { return t.account === id || t.from === id || t.to === id; }).length; }
 
 function totals() {
@@ -262,14 +281,14 @@ function computeStats(month, type) {
   var by = {}, total = 0;
   function add(k, c, cur) {
     if (!by[k]) by[k] = { cat: k, usd: 0, cur: {} };
-    var u = toUsd(c, cur); by[k].usd += u; by[k].cur[cur] = (by[k].cur[cur] || 0) + c; total += u;
+    var u = arguments[3] != null ? arguments[3] : toUsd(c, cur); by[k].usd += u; by[k].cur[cur] = (by[k].cur[cur] || 0) + c; total += u;
   }
   D.txs.forEach(function (t) {
     if (!t.date || t.date.slice(0, 7) !== month) return;
     if (type === 'gasto') {
-      if (t.type === 'gasto') add(t.category || '__none', t.amount, acctCur(t.account));
-      if (t.type === 'transfer' && t.fee > 0) add(cat(FEE_CAT) ? FEE_CAT : '__fee', t.fee, acctCur(t.from));
-    } else if (t.type === 'ingreso') add(t.category || '__none', t.amount, acctCur(t.account));
+      if (t.type === 'gasto') add(t.category || '__none', t.amount, acctCur(t.account), amtUsd(t));
+      if (t.type === 'transfer' && t.fee > 0) add(cat(FEE_CAT) ? FEE_CAT : '__fee', t.fee, acctCur(t.from), feeUsd(t));
+    } else if (t.type === 'ingreso') add(t.category || '__none', t.amount, acctCur(t.account), amtUsd(t));
   });
   var rows = Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return b.usd - a.usd; });
   return { total: total, rows: rows };
@@ -385,11 +404,11 @@ function txMatches(t) {
   }
   return true;
 }
-function expUsd(t) { var u = 0; if (t.type === 'gasto') u += toUsd(t.amount, acctCur(t.account)); if (t.type === 'transfer' && t.fee) u += toUsd(t.fee, acctCur(t.from)); return u; }
+function expUsd(t) { var u = 0; if (t.type === 'gasto') u += amtUsd(t); if (t.type === 'transfer' && t.fee) u += feeUsd(t); return u; }
 function diarioList() {
   var list = sortDesc(D.txs.filter(function (t) { return t.date && t.date.slice(0, 7) === U.month && txMatches(t); }));
   var inc = 0, exp = 0;
-  list.forEach(function (t) { if (t.type === 'ingreso') inc += toUsd(t.amount, acctCur(t.account)); exp += expUsd(t); });
+  list.forEach(function (t) { if (t.type === 'ingreso') inc += amtUsd(t); exp += expUsd(t); });
   var h = '<section class="sum" style="border-top:1px solid #343842"><div><div class="l">Ingresos</div><div class="v blue">' + fmtDisp(inc) + '</div></div><div><div class="l">Gastos</div><div class="v exp">' + fmtDisp(exp) + '</div></div><div><div class="l">Total</div><div class="v">' + fmtDisp(inc - exp) + '</div></div></section>';
   if (!list.length) return h + '<p class="note">No hay movimientos ' + (U.filter.q || U.filter.cat || U.filter.account ? 'con estos filtros ' : '') + 'en ' + monthLabel(U.month) + '. Toca el botón + para registrar uno.</p>';
   var day = '';
@@ -433,6 +452,10 @@ function txRow(t, ctx, afterBal) {
     title = 'Ajuste de saldo' + (t.note ? ' · ' + esc(t.note) : ''); sub = ctx ? '' : esc(acctName(t.account));
     amt = (t.amount >= 0 ? '+' : '−') + fmt(Math.abs(t.amount), acctCur(t.account)); cls = 'neu';
   }
+  var usdLine = '';
+  if (t.type === 'transfer') { if (acctCur(t.from) !== 'USD' && acctCur(t.to) !== 'USD') usdLine = '≈ ' + fmt(amtUsd(t), 'USD'); }
+  else if (acctCur(t.account) !== 'USD') usdLine = '≈ ' + fmt(Math.abs(amtUsd(t)), 'USD');
+  if (usdLine) amt += '<br><span class="sub">' + usdLine + '</span>';
   var line3 = (t.time ? time12(t.time) : '') + (afterBal != null ? (t.time ? ' · ' : '') + 'quedó en ' + fmt(afterBal, acctCur(ctx)) : '');
   var open = U.expanded === t.id;
   var h = '<div class="txw' + (open ? ' open' : '') + '"><button type="button" class="row" style="border:0" data-act="expand" data-id="' + esc(t.id) + '" aria-expanded="' + open + '">' + icon + '<div class="grow"><div>' + title + '</div>' + (sub ? '<div class="sub">' + sub + '</div>' : '') + (line3 ? '<div class="sub">' + line3 + '</div>' : '') + '</div><div class="' + cls + '" style="font-weight:600;text-align:right">' + amt + '</div></button>';
@@ -493,7 +516,7 @@ function viewAjustes() {
     h += '</div>';
   });
   h += '<div class="sec" style="padding-top:24px">Zona peligrosa</div><div style="padding:0 16px"><button type="button" class="btn danger" style="width:100%" data-act="wipe">Borrar todos los datos</button></div>';
-  h += '<p class="note">Mis Finanzas de ' + esc(D.owner || 'Jose') + ' · funciona sin internet · versión 1.0</p>';
+  h += '<p class="note">Mis Finanzas de ' + esc(D.owner || 'Jose') + ' · funciona sin internet · versión 1.1</p>';
   return h;
 }
 
@@ -613,7 +636,7 @@ function previewMov() {
   }
   if (!f.account || !(n.amt > 0)) return '';
   var ca = acctCur(f.account), p = line(f.account, f.type === 'gasto' ? -n.amt : n.amt);
-  if (ca !== 'USD') p += '<div class="sub">≈ ' + fmt(toUsd(n.amt, ca), 'USD') + ' a tu tasa de referencia</div>';
+  if (ca !== 'USD') p += '<div class="sub">≈ ' + fmt(toUsd(n.amt, ca), 'USD') + ' a ' + fmtRate(rate(ca)) + ' por dólar (queda fijo)</div>';
   return p;
 }
 function refreshPreview() { var pv = document.getElementById('pv'); if (pv) pv.innerHTML = previewMov(); }
@@ -663,10 +686,13 @@ function saveMov() {
   }
   if (s.x.editId) {
     var old = findTx(s.x.editId); var i = D.txs.indexOf(old);
+    var sameCur = old.type === doc.type && (doc.type === 'transfer' ? acctCur(old.from) === acctCur(doc.from) && acctCur(old.to) === acctCur(doc.to) : acctCur(old.account) === acctCur(doc.account));
+    if (sameCur && old.usdRate) doc.usdRate = old.usdRate;
+    fixUsd(doc, sameCur);
     doc.id = old.id; doc.createdAt = old.createdAt; doc.editedAt = new Date().toISOString();
     D.txs[i] = doc; U.expanded = null; commit('Cambios guardados.');
   } else {
-    doc.id = uid('t'); doc.createdAt = new Date().toISOString();
+    doc.id = uid('t'); doc.createdAt = new Date().toISOString(); fixUsd(doc);
     D.txs.push(doc); U.month = doc.date.slice(0, 7); commit('Guardado.');
   }
 }
@@ -691,7 +717,7 @@ function saveAcct() {
     a.initial = init; a.hidden = !!f.hidden;
     var nb = computeBalances(D.accounts, D.txs)[a.id] || 0;
     // si cambiaste el saldo actual, se registra un ajuste por la diferencia
-    if (cur !== oldCur && cur !== nb) D.txs.push({ id: uid('t'), type: 'ajuste', account: a.id, amount: cur - nb, note: 'Ajuste de saldo', date: todayStr(), time: nowTime(), createdAt: new Date().toISOString() });
+    if (cur !== oldCur && cur !== nb) D.txs.push(fixUsd({ id: uid('t'), type: 'ajuste', account: a.id, amount: cur - nb, note: 'Ajuste de saldo', date: todayStr(), time: nowTime(), createdAt: new Date().toISOString() }));
     commit('Cuenta guardada.');
   } else {
     D.accounts.push({ id: uid('a'), name: name, group: f.group, cur: f.cur || 'USD', initial: init, order: nextOrder(acctsOf(f.group, true)) });
@@ -723,7 +749,7 @@ function restoreFrom(file) {
   r.onload = function () {
     var x; try { x = JSON.parse(r.result); } catch (e) { x = null; }
     if (!validData(x)) { toast('Ese archivo no es una copia de Mis Finanzas.'); return; }
-    openSheet('confirm', {}, { title: 'Restaurar copia', msg: 'La copia tiene ' + x.accounts.length + ' cuentas y ' + x.txs.length + ' movimientos. Va a <strong>reemplazar</strong> todo lo que tienes ahora en la app. ¿Seguro?', yes: 'Sí, restaurar', danger: true, fn: function () { D = x; load2(); commit('Copia restaurada.'); } });
+    openSheet('confirm', {}, { title: 'Restaurar copia', msg: 'La copia tiene ' + x.accounts.length + ' cuentas y ' + x.txs.length + ' movimientos. Va a <strong>reemplazar</strong> todo lo que tienes ahora en la app. ¿Seguro?', yes: 'Sí, restaurar', danger: true, fn: function () { D = x; load2(); migrateUsd(); commit('Copia restaurada.'); } });
   };
   r.readAsText(file);
 }
